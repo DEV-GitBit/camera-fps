@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Camera FPS</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#101c24;color:#fff;font:15px system-ui,sans-serif}
+video,canvas{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover}
+canvas{touch-action:none}
+#start{position:fixed;inset:0;z-index:3;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;background:#101c24;text-align:center;padding:20px}
+h1{margin:0;font-size:30px}
+button{font:600 15px system-ui,sans-serif;border:2px solid #ffc531;border-radius:6px;background:#101c24cc;color:#fff;padding:10px 16px}
+#go{background:#ffc531;color:#101c24}
+#bar{position:fixed;z-index:2;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:12px;display:none;gap:10px;align-items:center;flex-wrap:wrap}
+label{background:#101c24cc;padding:8px 10px;border-radius:6px;display:flex;gap:8px;align-items:center}
+#cross{position:fixed;z-index:1;left:50%;top:50%;width:26px;height:26px;margin:-15px;border:2px solid #fff;border-radius:50%;display:none;pointer-events:none}
+#cross::after{content:"";position:absolute;left:11px;top:11px;width:4px;height:4px;border-radius:2px;background:currentColor}
+#cross.on{border-color:#ff4136;color:#ff4136}
+#msg{position:fixed;z-index:2;top:8px;left:50%;transform:translateX(-50%);background:#101c24cc;padding:6px 12px;border-radius:6px;white-space:nowrap;display:none}
+</style>
+</head>
+<body>
+<video id="cam" autoplay playsinline muted></video>
+<div id="cross"></div>
+<div id="msg"></div>
+<div id="bar">
+  <button id="mode">Aim: motion</button>
+  <button id="center">Recentre</button>
+  <label>Touch sensitivity <input id="sens" type="range" min="0.3" max="3" step="0.1" value="1"></label>
+</div>
+<div id="start">
+  <h1>Camera FPS</h1>
+  <p>Hold your phone sideways and play in a clear space.</p>
+  <button id="go">Start camera</button>
+  <p id="err"></p>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
+const renderer = new THREE.WebGLRenderer({alpha: true, antialias: true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+
+// Test targets placed all around the player: [angle in degrees, height]
+const targets = [[0,0],[50,1],[-60,-1],[120,.5],[-130,1.5],[180,0]].map(([deg, y]) => {
+  const g = new THREE.Group();
+  [[.6,0xff4136],[.4,0xffffff],[.2,0xff4136]].forEach(([r, color], i) => {
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(r, 32), new THREE.MeshBasicMaterial({color}));
+    disc.position.z = i * .01;
+    g.add(disc);
+  });
+  const a = deg * Math.PI / 180;
+  g.position.set(-Math.sin(a) * 7, y, -Math.cos(a) * 7);
+  g.lookAt(0, y, 0);
+  scene.add(g);
+  return g;
+});
+
+let motion = true, gotSensor = false, needCentre = true;
+let yaw = 0, pitch = 0, offset = 0, last = null;
+const device = new THREE.Quaternion(), euler = new THREE.Euler();
+const flat = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2);
+const turn = new THREE.Quaternion();
+const Z = new THREE.Vector3(0, 0, 1), Y = new THREE.Vector3(0, 1, 0);
+
+function onTilt(e) {
+  if (e.alpha === null) return;
+  gotSensor = true;
+  const rad = Math.PI / 180;
+  const screenAngle = (screen.orientation ? screen.orientation.angle : window.orientation || 0) * rad;
+  euler.set(e.beta * rad, e.alpha * rad, -e.gamma * rad, 'YXZ');
+  device.setFromEuler(euler).multiply(flat).multiply(turn.setFromAxisAngle(Z, -screenAngle));
+}
+
+function recentre() {
+  if (motion) needCentre = true;
+  else yaw = pitch = 0;
+}
+
+function setMode(useMotion) {
+  if (!useMotion) {
+    euler.setFromQuaternion(camera.quaternion, 'YXZ');
+    yaw = euler.y; pitch = euler.x;
+  }
+  motion = useMotion;
+  needCentre = true;
+  $('mode').textContent = 'Aim: ' + (motion ? 'motion' : 'touch');
+}
+
+function say(text) {
+  $('msg').textContent = text;
+  $('msg').style.display = 'block';
+  clearTimeout(say.timer);
+  say.timer = setTimeout(() => $('msg').style.display = 'none', 3000);
+}
+
+$('mode').onclick = () => {
+  if (!motion && !gotSensor) return say('No motion sensor detected');
+  setMode(!motion);
+};
+$('center').onclick = recentre;
+
+const canvas = renderer.domElement;
+canvas.onpointerdown = e => { if (!last) { last = {id: e.pointerId, x: e.clientX, y: e.clientY}; canvas.setPointerCapture(e.pointerId); } };
+canvas.onpointermove = e => {
+  if (!last || e.pointerId !== last.id) return;
+  if (!motion) {
+    const k = .004 * $('sens').value;
+    yaw += (e.clientX - last.x) * -k;
+    pitch = Math.max(-1.4, Math.min(1.4, pitch - (e.clientY - last.y) * k));
+  }
+  last.x = e.clientX; last.y = e.clientY;
+};
+canvas.onpointerup = canvas.onpointercancel = e => { if (last && e.pointerId === last.id) last = null; };
+
+$('go').onclick = async () => {
+  try {
+    // iPhone asks for motion permission; Android does not
+    if (window.DeviceOrientationEvent && DeviceOrientationEvent.requestPermission) {
+      await DeviceOrientationEvent.requestPermission().catch(() => {});
+    }
+    addEventListener('deviceorientation', onTilt);
+    $('cam').srcObject = await navigator.mediaDevices.getUserMedia({
+      video: {facingMode: 'environment', width: {ideal: 1280}, height: {ideal: 720}}
+    });
+  } catch (e) {
+    $('err').textContent = 'Camera did not start (' + e.name + '). Allow camera access for this site, then try again.';
+    return;
+  }
+  try {
+    await document.documentElement.requestFullscreen();
+    await screen.orientation.lock('landscape');
+  } catch (e) {}
+  $('start').style.display = 'none';
+  $('bar').style.display = 'flex';
+  $('cross').style.display = 'block';
+  setTimeout(() => { if (!gotSensor) { setMode(false); say('No motion sensor found. Swipe to aim.'); } }, 1500);
+};
+
+const ray = new THREE.Raycaster(), centre = new THREE.Vector2();
+renderer.setAnimationLoop(() => {
+  if (motion && gotSensor) {
+    if (needCentre) {
+      euler.setFromQuaternion(device, 'YXZ');
+      offset = -euler.y;
+      needCentre = false;
+    }
+    camera.quaternion.setFromAxisAngle(Y, offset).multiply(device);
+  } else if (!motion) {
+    camera.quaternion.setFromEuler(euler.set(pitch, yaw, 0, 'YXZ'));
+  }
+  camera.updateMatrixWorld();
+  ray.setFromCamera(centre, camera);
+  $('cross').classList.toggle('on', ray.intersectObjects(targets, true).length > 0);
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
