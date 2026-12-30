@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Flashlight beacon test</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#101c24;color:#fff;font:15px system-ui,sans-serif}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+#ring{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);border:2px solid #fff;border-radius:50%;display:none}
+#ring.hit{border-color:#35e06a;border-width:5px}
+.panel{position:fixed;left:12px;right:12px;bottom:max(12px,env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center}
+button,label,#info{font:600 15px system-ui,sans-serif;border:2px solid #ffc531;border-radius:6px;background:#101c24dd;color:#fff;padding:10px 14px}
+#info{position:fixed;top:max(10px,env(safe-area-inset-top));left:12px;right:12px;text-align:center}
+</style>
+</head>
+<body>
+<video id="cam" autoplay playsinline muted></video>
+<div id="ring"></div>
+<div id="info">Choose what this phone does</div>
+<div class="panel" id="roles">
+  <button id="beacon">This phone is the LIGHT</button>
+  <button id="detect">This phone DETECTS</button>
+</div>
+<div class="panel" id="lightBar" hidden><button id="blink">Blink: off</button></div>
+<div class="panel" id="findBar" hidden>
+  <button id="dark">Darken camera</button>
+  <label>Brightness needed <input id="level" type="range" min="180" max="254" value="240"></label>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $('info').textContent = t;
+let track;
+
+async function openCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: {facingMode: 'environment', width: {ideal: 1920}, height: {ideal: 1080}}
+  });
+  $('cam').srcObject = stream;
+  await $('cam').play();
+  track = stream.getVideoTracks()[0];
+  try { await navigator.wakeLock.request('screen'); } catch (e) {}
+  $('roles').hidden = true;
+}
+const caps = () => track.getCapabilities ? track.getCapabilities() : {};
+const set = c => track.applyConstraints({advanced: [c]});
+const fail = e => say('Could not start: ' + e.name + '. Allow camera access and reload.');
+
+$('beacon').onclick = async () => {
+  try {
+    await openCamera();
+    await new Promise(r => setTimeout(r, 500));
+    if (!caps().torch) return say('This phone or browser does not allow flashlight control.');
+    await set({torch: true});
+  } catch (e) { return fail(e); }
+  say('Flashlight on. Point the BACK of this phone at the detector.');
+  $('lightBar').hidden = false;
+  let timer, on = true;
+  $('blink').onclick = () => {
+    if (timer) {
+      clearInterval(timer); timer = null; on = true; set({torch: true});
+    } else {
+      timer = setInterval(() => { on = !on; set({torch: on}); }, 300);
+    }
+    $('blink').textContent = 'Blink: ' + (timer ? 'on' : 'off');
+  };
+};
+
+$('detect').onclick = async () => {
+  try { await openCamera(); } catch (e) { return fail(e); }
+  $('findBar').hidden = false;
+  $('ring').style.display = 'block';
+  let dark = false;
+  $('dark').onclick = async () => {
+    const x = caps().exposureCompensation;
+    if (!x) return say('Darkening is not supported here.');
+    dark = !dark;
+    await set({exposureCompensation: dark ? x.min : 0});
+    $('dark').textContent = dark ? 'Normal camera' : 'Darken camera';
+  };
+
+  // Read only the middle of the picture, at full resolution, so a distant light is not lost
+  const SIZE = 160;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = SIZE;
+  const ctx = canvas.getContext('2d', {willReadFrequently: true});
+  const history = [];
+  function scan() {
+    requestAnimationFrame(scan);
+    const v = $('cam');
+    if (!v.videoWidth) return;
+    const d = SIZE * Math.max(innerWidth / v.videoWidth, innerHeight / v.videoHeight);
+    $('ring').style.width = $('ring').style.height = d + 'px';
+    ctx.drawImage(v, (v.videoWidth - SIZE) / 2, (v.videoHeight - SIZE) / 2, SIZE, SIZE, 0, 0, SIZE, SIZE);
+    const px = ctx.getImageData(0, 0, SIZE, SIZE).data;
+    let bright = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      if (.3 * px[i] + .6 * px[i + 1] + .1 * px[i + 2] >= $('level').value) bright++;
+    }
+    const tooMuch = bright > SIZE * SIZE * .2;
+    const found = bright >= 3 && !tooMuch;
+    const now = performance.now();
+    history.push({now, found});
+    while (now - history[0].now > 2000) history.shift();
+    const changes = history.filter((h, i) => i && h.found !== history[i - 1].found).length;
+    $('ring').classList.toggle('hit', found);
+    say((tooMuch ? 'Area too bright' : found ? 'LIGHT FOUND' : 'No light') +
+      (changes >= 4 ? ' · BLINKING' : '') + ' · bright dots: ' + bright);
+  }
+  scan();
+};
+</script>
+</body>
+</html>
